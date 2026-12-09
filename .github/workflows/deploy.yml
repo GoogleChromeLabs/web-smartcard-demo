@@ -8,6 +8,9 @@ on:
         type: environment
         required: true
 
+permissions:
+  contents: read
+
 concurrency:
   group: deploy
   cancel-in-progress: false
@@ -19,6 +22,7 @@ jobs:
     environment: ${{ inputs.environment }}
     permissions:
       contents: write
+      id-token: write
     env:
       EXPECTED_WEB_BUNDLE_ID: cpt62davrxj4yzauslsummydorzgy2kcnhbayaziceuqlzhaue7qaaic
 
@@ -140,24 +144,76 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STEPS_PACKAGE_VERSION_OUTPUTS_VERSION: ${{ steps.package_version.outputs.version }}
 
-      - name: Create GitHub Release
+      - name: Authenticate to Google Cloud (OSS Exit Gate)
+        if: github.repository == 'GoogleChromeLabs/web-smartcard-demo'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: "projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github"
+
+      - name: Set up Cloud SDK
+        if: github.repository == 'GoogleChromeLabs/web-smartcard-demo'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Stage release assets and trigger OSS Exit Gate
+        if: github.repository == 'GoogleChromeLabs/web-smartcard-demo'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           SWBN_ASSET_PATH: ${{ steps.swbn_asset_prep.outputs.swbn_path }}
           UPDATE_JSON_ASSET_PATH: ${{ steps.update_json_prep.outputs.update_json_path }}
-          STEPS_PACKAGE_VERSION_OUTPUTS_VERSION: ${{ steps.package_version.outputs.version }}
+          RELEASE_VERSION: ${{ steps.package_version.outputs.version }}
         run: |
-          set -e
-          UPDATE_MANIFEST_URL="https://github.com/$GH_REPO/releases/download/${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}/update.json"
+          set -euo pipefail
+          UPDATE_MANIFEST_URL="https://github.com/${GH_REPO}/releases/download/${RELEASE_VERSION}/update.json"
+          STAGE_DIR="$(mktemp -d "${RUNNER_TEMP}/exit-gate-stage.XXXXXX")"
+          MANIFEST_FILE="${RUNNER_TEMP}/manifest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          trap 'rm -rf "${STAGE_DIR}" "${MANIFEST_FILE}"' EXIT
 
-          # Prepare release notes to a temporary file for correct formatting
-          NOTES_FILE="release_notes.md"
-          echo -e "---\n\n\`\`\`json\n[\n  {\n    \"web_bundle_id\": \"$EXPECTED_WEB_BUNDLE_ID\",\n    \"update_manifest_url\": \"$UPDATE_MANIFEST_URL\"\n  }\n]\n\`\`\`" > "$NOTES_FILE"
+          cp "${SWBN_ASSET_PATH}" "${UPDATE_JSON_ASSET_PATH}" "${STAGE_DIR}/"
+          printf '%s\n' \
+            '---' \
+            '' \
+            '```json' \
+            '[' \
+            '  {' \
+            "    \"web_bundle_id\": \"${EXPECTED_WEB_BUNDLE_ID}\"," \
+            "    \"update_manifest_url\": \"${UPDATE_MANIFEST_URL}\"" \
+            '  }' \
+            ']' \
+            '```' > "${STAGE_DIR}/EXIT_GATE_CHANGELOG"
 
-          ASSET_ARGS=("$SWBN_ASSET_PATH" "$UPDATE_JSON_ASSET_PATH")
+          STAGING_VERSION="${RELEASE_VERSION}-r${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gcloud artifacts generic upload \
+            --project=oss-exit-gate-prod \
+            --repository=web-smartcard-demo--githubreleases \
+            --location=us \
+            --package=web-smartcard-demo \
+            --version="${STAGING_VERSION}" \
+            --source-directory="${STAGE_DIR}"
 
-          gh release create "${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}" "${ASSET_ARGS[@]}" \
-            --repo "$GH_REPO" \
-            --title "Release ${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}" \
-            --notes-file "$NOTES_FILE" # Changed from --notes to --notes-file
+          jq -n \
+            --arg tag "${RELEASE_VERSION}" \
+            --arg ver "${STAGING_VERSION}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  packages: [
+                    {
+                      name: "web-smartcard-demo",
+                      version: $ver
+                    }
+                  ]
+                }
+              ],
+              registry_config: {
+                github_releases: {
+                  name: ("Release " + $tag),
+                  tag: $tag,
+                  is_draft: false,
+                  is_prerelease: false
+                }
+              }
+            }' > "${MANIFEST_FILE}"
+
+          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" \
+            "gs://oss-exit-gate-prod-projects-bucket/web-smartcard-demo/githubreleases/manifests/manifest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
