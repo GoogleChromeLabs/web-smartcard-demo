@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: ${{ inputs.environment }}
     permissions:
-      contents: write
+      contents: read
       id-token: write
     env:
       EXPECTED_WEB_BUNDLE_ID: cpt62davrxj4yzauslsummydorzgy2kcnhbayaziceuqlzhaue7qaaic
@@ -130,20 +130,6 @@ jobs:
           STEPS_PACKAGE_VERSION_OUTPUTS_VERSION: ${{ steps.package_version.outputs.version }}
           STEPS_PACKAGE_VERSION_OUTPUTS_PREVIOUS_VERSION: ${{ steps.package_version.outputs.previous_version }}
 
-      - name: Create Git tag
-        run: |
-          git config user.name "${GITHUB_ACTOR}"
-          git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-          git tag -a "${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}" -m "Release ${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}"
-          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w 0)"
-          GIT_CONFIG_COUNT=1 \
-            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
-            GIT_CONFIG_VALUE_0="$AUTH_HEADER" \
-            git push origin "refs/tags/${STEPS_PACKAGE_VERSION_OUTPUTS_VERSION}"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          STEPS_PACKAGE_VERSION_OUTPUTS_VERSION: ${{ steps.package_version.outputs.version }}
-
       - name: Authenticate to Google Cloud (OSS Exit Gate)
         if: github.repository == 'GoogleChromeLabs/web-smartcard-demo'
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -192,6 +178,7 @@ jobs:
 
           jq -n \
             --arg tag "${RELEASE_VERSION}" \
+            --arg commit "${GITHUB_SHA}" \
             --arg ver "${STAGING_VERSION}" \
             '{
               publish_all: false,
@@ -209,11 +196,20 @@ jobs:
                 github_releases: {
                   name: ("Release " + $tag),
                   tag: $tag,
+                  commit: $commit,
                   is_draft: false,
                   is_prerelease: false
                 }
               }
             }' > "${MANIFEST_FILE}"
 
-          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" \
-            "gs://oss-exit-gate-prod-projects-bucket/web-smartcard-demo/githubreleases/manifests/manifest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          MANIFEST_URI="gs://oss-exit-gate-prod-projects-bucket/web-smartcard-demo/githubreleases/manifests/manifest-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+          gcloud storage cp --if-generation-match=0 "${MANIFEST_FILE}" "${MANIFEST_URI}"
+
+          {
+            echo "### OSS Exit Gate release handoff"
+            echo "- Release tag: \`${RELEASE_VERSION}\` (commit \`${GITHUB_SHA}\`)"
+            echo "- Staged Artifact Registry version: \`${STAGING_VERSION}\`"
+            echo "- Manifest uploaded: \`${MANIFEST_URI}\`"
+            echo "- Note: GitHub tag creation and release publishing proceed asynchronously via OSS Exit Gate."
+          } >> "${GITHUB_STEP_SUMMARY}"
